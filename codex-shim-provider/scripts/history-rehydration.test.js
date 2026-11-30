@@ -45,7 +45,7 @@ test('Claude fresh, resume-failure and ephemeral paths are wired to raw history'
  const s=readFileSync(here+'/../../claude-code-shim-provider/scripts/server-v3.js','utf8');expect(s).toContain('const freshSession = !this.sessionId && !this.live;');expect(s).toContain('historyMessages: body.messages || []');expect(s).toContain('promptForSession(extra.historyMessages, blocksToPrompt(ib), true)');expect(s).toContain('this.sessionId = null; this.sent = []; seen.clear(); prior.clear(); unseen = inputs;');
 });
 
-test('detached old-thread compact cannot mark a replacement thread compacted',()=>{const s=readFileSync(here+'/server-v2.js','utf8');expect(s).toContain('if (st.threadId !== state.threadId)');expect(s.indexOf('if (st.threadId !== state.threadId)')).toBeLessThan(s.indexOf('st.compactedAt = Date.now()'));});
+test('detached old-thread compact cannot mark a replacement thread compacted',()=>{const s=readFileSync(here+'/server-v2.js','utf8');expect(s).toContain('if (st.threadId !== tid)');expect(s.indexOf('if (st.threadId !== tid)')).toBeLessThan(s.indexOf('st.compactedAt = Date.now()'));});
 
 test('foreign reply text: frame, trimmed text, recorded tool calls; empty parts dropped',()=>{
   const t=foreignReplyText('  hello  ',[{id:'call_1',function:{name:'bash',arguments:'{"command":"ls"}'}},{id:'call_2',function:{name:'file_read',arguments:{path:'/x'}}}]);

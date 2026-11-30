@@ -36,3 +36,91 @@ test("turn/start does not retry unrelated errors and gives up after timeout", as
   await expect(p).rejects.toThrow("ActiveTurnNotSteerable");
   expect(calls).toBe(5); // attempts at t=0,500,1000,1500,2000
 });
+
+import { createCompactionLock, CompactionBusyError } from "./compaction-turn.js";
+
+function fixture(request = async () => ({})) {
+  let now = 0, serial = 0;
+  const timers = new Map(), calls = [], logs = [], finishes = [];
+  const lock = createCompactionLock({ threadId: "t", request: async (m, p) => { calls.push([m, p]); return request(m, p); },
+    softTimeoutMs: 180, interruptAfterMs: 600, now: () => now,
+    setTimer: (fn, ms) => { timers.set(++serial, { at: now + ms, fn }); return serial; },
+    clearTimer: id => timers.delete(id), log: m => logs.push(m), onFinish: r => finishes.push(r) });
+  const tick = async ms => { now += ms; for (const [id, t] of [...timers]) if (t.at <= now) { timers.delete(id); t.fn(); } await Promise.resolve(); await Promise.resolve(); };
+  const start = () => lock.onNotification("turn/started", { turn: { id: "compact-1" } });
+  const end = (status = "completed", id = "compact-1") => lock.onNotification("turn/completed", { turn: { id, status } });
+  return { lock, calls, logs, finishes, timers, tick, start, end };
+}
+
+test("wait timeout and slow threshold retain guard; no turn/start; late completion releases", async () => {
+  const f = fixture(); f.lock.start(); f.start();
+  const waiting = f.lock.wait(200).catch(e => e);
+  await f.tick(201); expect(await waiting).toBeInstanceOf(CompactionBusyError);
+  expect(f.lock.finished).toBe(false); expect(f.finishes).toHaveLength(0);
+  expect(f.calls.map(x => x[0])).toEqual(["thread/compact/start"]);
+  expect(f.logs).toContain("slow compaction; lock retained");
+  f.end(); expect((await f.lock.wait()).compacted).toBe(true);
+  expect(f.finishes).toHaveLength(1); expect(f.timers.size).toBe(0);
+});
+
+test("watchdog interrupt acknowledgement never unlocks; confirmed interruption does", async () => {
+  const f = fixture(); f.lock.start(); f.start(); await f.tick(601);
+  expect(f.calls[1]).toEqual(["turn/interrupt", { threadId: "t", turnId: "compact-1" }]);
+  expect(f.lock.finished).toBe(false);
+  f.end("interrupted"); expect(await f.lock.done).toMatchObject({ compacted: false, failed: "compaction turn interrupted" });
+  expect(f.timers.size).toBe(0);
+});
+
+test("missing turn id is fail-closed; late started notification triggers one interrupt", async () => {
+  const f = fixture(); f.lock.start(); await f.tick(601);
+  expect(f.calls).toHaveLength(1); expect(f.lock.finished).toBe(false);
+  f.start(); await f.tick(1); f.start(); await f.tick(1);
+  expect(f.calls).toHaveLength(2); f.end();
+});
+
+test("interrupt failure retains lock until confirmed terminal event", async () => {
+  const f = fixture(async m => { if (m === "turn/interrupt") throw new Error("cannot interrupt"); });
+  f.lock.start(); f.start(); await f.tick(601); await f.tick(1);
+  expect(f.lock.finished).toBe(false); f.end(); expect((await f.lock.done).compacted).toBe(true);
+});
+
+test("wrong turn completion and contextCompaction item do not unlock", async () => {
+  const f = fixture(); f.lock.start(); f.start(); f.end("completed", "other");
+  f.lock.onNotification("item/completed", { item: { type: "contextCompaction" } });
+  expect(f.lock.finished).toBe(false); f.end(); expect((await f.lock.done).compacted).toBe(true);
+});
+
+test("upstream process exit releases all waiters as failure and clears timers", async () => {
+  const f = fixture(); f.lock.start(); f.start();
+  const a = f.lock.wait(), b = f.lock.wait(); f.lock.fail("app-server exited");
+  expect(await a).toMatchObject({ compacted: false, failed: "app-server exited" });
+  expect(await b).toEqual(await a); expect(f.timers.size).toBe(0);
+  f.end(); expect(f.finishes).toHaveLength(1);
+});
+
+test("RPC error rejects compaction cleanly; Compact busy rejection retains guard", async () => {
+  const f = fixture(async () => { throw new Error("bad request"); }); f.lock.start();
+  expect(await f.lock.done).toMatchObject({ compacted: false, failed: "Error: bad request" });
+  expect(f.timers.size).toBe(0);
+  const busy = fixture(async () => { throw new Error("ActiveTurnNotSteerable { turn_kind: Compact }"); });
+  busy.lock.start(); await busy.tick(1); await busy.tick(1);
+  expect(busy.lock.finished).toBe(false); busy.lock.fail("app-server exited");
+});
+
+test("hung start RPC still permits watchdog and terminal notification processing", async () => {
+  const f = fixture(m => m === "thread/compact/start" ? new Promise(() => {}) : Promise.resolve({}));
+  f.lock.start(); f.start(); await f.tick(601);
+  expect(f.calls).toHaveLength(2); f.end(); expect((await f.lock.done).compacted).toBe(true);
+});
+
+test("one chat's timeout cannot unlock another chat", async () => {
+  const a = fixture(), b = fixture(); a.lock.start(); b.lock.start(); a.start(); b.start();
+  a.end(); expect((await a.lock.done).compacted).toBe(true); expect(b.lock.finished).toBe(false);
+  b.end("failed"); expect((await b.lock.done).compacted).toBe(false);
+});
+
+test("start RPC rejection after turn/started is uncertain: retain lock until terminal", async () => {
+  const f = fixture(async () => { throw new Error("late start error"); });
+  f.lock.start(); f.start(); await f.tick(1); await f.tick(1);
+  expect(f.lock.finished).toBe(false); f.end(); expect((await f.lock.done).compacted).toBe(true);
+});

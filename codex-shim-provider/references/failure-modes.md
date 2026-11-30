@@ -42,3 +42,38 @@ other chats are not interrupted or deleted by an HTTP disconnect.
 
 Quota-free regressions: `bun test scripts/sse-writer.test.js` and
 `python3 tests/test-disconnect.py` (fake app-server; same-process recovery).
+
+
+## Native compaction outlives the HTTP wait budget (Nov 30)
+
+Symptom: `ActiveTurnNotSteerable { turn_kind: Compact }` immediately after a
+180-second native compaction timeout. The summary fork succeeded, but the live
+thread was still compacting. The old shim dropped its lock and notification
+handler at the timeout, then retried `turn/start` for only ten more seconds.
+
+The completion guard now has a separate lifetime from each HTTP waiter:
+
+- Register before publishing summary `[DONE]`; keep routing compact notifications
+  after an HTTP timeout/disconnect. `item/completed(contextCompaction)` is not enough.
+- At `SHIM_COMPACT_SOFT_MS` (default 180000), log slow progress without unlocking.
+- At `SHIM_COMPACT_WAIT_MS` (default 200000), return SSE error code
+  `compaction_in_progress` with an actionable message. Do NOT feed/mark the input
+  sent. The same message can be retried after the terminal event.
+- At `SHIM_COMPACT_INTERRUPT_MS` (default 600000), request `turn/interrupt` for the
+  observed compact turn ID. An accepted interrupt does not unlock: wait for that
+  turn's `turn/completed`. Interrupted/failed is NOT successful compaction.
+- Missing turn ID, rejected interrupt, or no terminal event: remain fail-closed.
+  `/chats.compactingThreads` exposes ID, age and interrupt state for diagnosis.
+  Do not auto-restart the shared process or delete/recreate a user's thread.
+  A confirmed app-server exit releases waiters with failure; retry resumes from disk.
+- An old thread's completion cannot write into a replacement thread. Completion
+  metadata updates the canonical live owner as well as persisted state.
+
+Tests: `bun test scripts/compaction-turn.test.js` and
+`python3 tests/test-compaction-timeout.py` (real HTTP/SSE, fake app-server,
+shortened clocks, no model quota). Includes late completion, interrupt ACK before
+completion, rejected interrupt, retained input on retry and unaffected other chats.
+
+Deployment: commit and push canonical repo first, verify recursive module hashes,
+then wait for finalized initiating reply, no active Codex work/compaction, no
+recent parked calls and a quiet journal. Restart ONLY `codex-shim.service`.

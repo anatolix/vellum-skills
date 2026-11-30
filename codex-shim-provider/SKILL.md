@@ -41,6 +41,7 @@ Read [references/architecture.md](references/architecture.md) when changing code
 python3 tests/test-reasoning.py
 python3 tests/test-patch.py
 python3 tests/test-late-tools.py
+python3 tests/test-compaction-timeout.py
 bun test scripts/
 bash -n scripts/run.sh scripts/patch-vellum-retry.sh
 ```

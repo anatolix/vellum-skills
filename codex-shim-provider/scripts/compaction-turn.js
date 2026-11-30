@@ -4,13 +4,15 @@
 // "ActiveTurnNotSteerable { turn_kind: Compact }" on Oct 4 2026).
 
 export function createCompactionTracker() {
-  const s = { sawCompactionItem: false, turnCompleted: false, failed: null };
+  const s = { sawCompactionItem: false, turnCompleted: false, failed: null, turnId: null };
   return {
     state: s,
     onNotification(method, p = {}) {
+      if (method === "turn/started" && p.turn?.id && !s.turnId) s.turnId = p.turn.id;
+      if (p.turn?.id && s.turnId && p.turn.id !== s.turnId) return;
       if (method === "item/completed" && p.item?.type === "contextCompaction") s.sawCompactionItem = true;
       if (method === "turn/completed") {
-        if (p.turn?.status === "failed" || p.turn?.error) s.failed = p.turn?.error?.message || "compaction turn failed";
+        if (p.turn?.status !== "completed" || p.turn?.error) s.failed = p.turn?.error?.message || `compaction turn ${p.turn?.status || "unknown"}`;
         else s.turnCompleted = true;
       }
     },
@@ -36,4 +38,78 @@ export async function startTurnWithRetry(request, params, opts = {}) {
       await sleep(delayMs);
     }
   }
+}
+
+// A caller's wait budget is NOT the upstream turn's lifetime. Keep this guard
+// registered after slow/wait timeouts, until a terminal notification (or process exit).
+export class CompactionBusyError extends Error {
+  constructor() {
+    super("Сжатие истории ещё идёт. Запрос не отправлен в Codex; повторите после завершения сжатия.");
+    this.code = "compaction_in_progress";
+  }
+}
+
+export function createCompactionLock({ threadId, request, softTimeoutMs = 180000,
+  interruptAfterMs = 600000, log = () => {}, onFinish = () => {},
+  setTimer = setTimeout, clearTimer = clearTimeout, now = () => Date.now() }) {
+  const tracker = createCompactionTracker();
+  const startedAt = now();
+  let resolveDone, settled = false, started = false, interruptDue = false, interruptSent = false;
+  let softTimer, hardTimer;
+  const done = new Promise(resolve => { resolveDone = resolve; });
+  const finish = failed => {
+    if (settled) return;
+    settled = true;
+    clearTimer(softTimer); clearTimer(hardTimer);
+    const result = { compacted: !failed && tracker.compacted, failed: failed || tracker.state.failed,
+      elapsedMs: now() - startedAt };
+    try { onFinish(result); } catch (e) { log(`completion callback failed: ${e}`); }
+    resolveDone(result);
+  };
+  const interrupt = () => {
+    if (settled || !interruptDue || interruptSent || !tracker.state.turnId) return;
+    interruptSent = true;
+    log(`watchdog: interrupting compact turn ${tracker.state.turnId}; keeping lock until turn/completed`);
+    // An accepted interrupt is not completion. Even an RPC that never responds
+    // must not prevent processing the eventual terminal notification.
+    Promise.resolve().then(() => { if (!settled) return request("turn/interrupt", { threadId, turnId: tracker.state.turnId }); })
+      .catch(e => log(`interrupt failed (lock retained): ${e}`));
+  };
+  return {
+    done,
+    get finished() { return settled; },
+    get status() { return { threadId, turnId: tracker.state.turnId, ageMs: now() - startedAt, interruptSent }; },
+    start() {
+      if (started || settled) return;
+      started = true;
+      softTimer = setTimer(() => log("slow compaction; lock retained"), softTimeoutMs);
+      hardTimer = setTimer(() => {
+        interruptDue = true;
+        if (!tracker.state.turnId) log("watchdog: no compact turn id; lock retained, manual recovery required");
+        interrupt();
+      }, interruptAfterMs);
+      Promise.resolve().then(() => { if (!settled) return request("thread/compact/start", { threadId }); }).catch(e => {
+        if (settled) return;
+        // Another Compact turn may already exist: rejection does not prove idle.
+        if (isCompactTurnBusy(e) || tracker.state.turnId) { log(`start uncertain/busy (lock retained): ${e}`); return; }
+        finish(String(e));
+      });
+    },
+    onNotification(method, p) {
+      if (settled) return;
+      tracker.onNotification(method, p);
+      if (tracker.finished) finish();
+      else interrupt();
+    },
+    fail(reason) { finish(reason); }, // only when app-server is known dead
+    async wait(timeoutMs = 200000) {
+      if (settled) return done;
+      let timer;
+      try {
+        return await Promise.race([done, new Promise((_, reject) => {
+          timer = setTimer(() => reject(new CompactionBusyError()), timeoutMs);
+        })]);
+      } finally { clearTimer(timer); }
+    },
+  };
 }

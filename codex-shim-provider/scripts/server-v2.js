@@ -16,7 +16,7 @@
 //   SHIM_SAFE_MODEL_CATALOG (default ~/codex-shim/native-safe-model-catalog.json)
 //   SHIM_DEBUG=1     verbose logging
 
-import { createCompactionTracker, startTurnWithRetry } from "./compaction-turn.js";
+import { createCompactionLock, startTurnWithRetry } from "./compaction-turn.js";
 import { spawn } from "bun";
 import { createHash } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from "fs";
@@ -138,14 +138,21 @@ srv.start();
 // per-thread handler registry (multiple concurrent conversations)
 const threadHandlers = new Map(); // threadId -> { notif(method,p), request(m) }
 const liveThreads = new Set();    // threads loaded in the current app-server process
-const compactLocks = new Map();   // threadId -> Promise: native compaction in flight; turns wait for it
+const compactLocks = new Map();   // threadId -> completion guard; timeout never unlocks it
+const compactMs = (name, fallback) => {
+  const n = Number(process.env[name]); return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+const COMPACT_WAIT_MS = compactMs("SHIM_COMPACT_WAIT_MS", 200000);
+const COMPACT_SOFT_MS = compactMs("SHIM_COMPACT_SOFT_MS", 180000);
+const COMPACT_INTERRUPT_MS = compactMs("SHIM_COMPACT_INTERRUPT_MS", 600000);
 async function awaitCompactLock(threadId, tag) {
   const p = compactLocks.get(threadId); if (!p) return;
   const t0 = Date.now(); log(`[compact] ${tag} turn waits for native compaction`);
-  await Promise.race([p, new Promise(r => setTimeout(r, 200000))]);
+  await p.wait(COMPACT_WAIT_MS);
   log(`[compact] ${tag} wait over after ${Date.now() - t0}ms`);
 }
 srv.onExit = code => {
+  for (const lock of [...compactLocks.values()]) lock.fail(`app-server exited (${code})`);
   for (const [tid, owner] of threadOwners) {
     noticeTransport.queue(owner.key, noticeText("codex-shim", "CLI завершён", `${owner.model}; код=${code}`));
     threadHandlers.get(tid)?.notif("turn/completed", {turn:{status:"failed",error:{message:`app-server exited (${code})`}}});
@@ -157,6 +164,8 @@ srv.onNotification = (method, p) => {
     const owner = threadOwners.get(p.threadId);
     if (owner?.state && !owner.retired && recordCodexUsage(owner.state, p.tokenUsage, p.turnId)) persistState(owner.key, owner.state);
   }
+  const compact = p.threadId && compactLocks.get(p.threadId);
+  if (compact) { compact.onNotification(method, p); return; }
   const h = p.threadId && threadHandlers.get(p.threadId);
   if (h) h.notif(method, p);
   else if (method === "turn/completed") {
@@ -165,6 +174,11 @@ srv.onNotification = (method, p) => {
   }
 };
 srv.onServerRequest = async m => {
+  if (compactLocks.has(m.params?.threadId)) {
+    if (m.method === "currentTime/read") return { currentTimeAt: Math.floor(Date.now() / 1000) };
+    if (m.method === "item/tool/call") return { contentItems: [{ type: "inputText", text: "Tools are disabled during compaction." }], success: false };
+    return failClosedApprovalResponse(m.method) ?? {};
+  }
   const h = m.params?.threadId && threadHandlers.get(m.params.threadId);
   if (h) return h.request(m);
   if (m.method === "currentTime/read") return { currentTimeAt: Math.floor(Date.now() / 1000) };
@@ -475,44 +489,40 @@ async function handleCompaction({ req, key, model, blocks, lastUserBlock, effort
       }
       const usage = pendingCodexUsage(usageState);
       log(`[compact] ${tag} fork summary ${text.length} chars in ${Date.now() - f0}ms valid=${ok} in=${usage.input} cached=${usage.cached} out=${usage.output}`);
+      // Register before closing the summary stream: the very next HTTP request
+      // must see the lock even when native compaction takes longer than its wait budget.
+      if (ok && !parkedNow) {
+        const tid = state.threadId;
+        const lock = createCompactionLock({ threadId: tid,
+          request: (method, params) => srv.request(method, params),
+          softTimeoutMs: COMPACT_SOFT_MS, interruptAfterMs: COMPACT_INTERRUPT_MS,
+          log: message => log(`[compact] ${tag} ${message}`),
+          onFinish: ({ compacted, failed, elapsedMs }) => {
+            if (compactLocks.get(tid) !== lock) return;
+            compactLocks.delete(tid);
+            log(`[compact] ${tag} native compaction ${compacted ? "done" : "FAILED: " + failed} in ${elapsedMs}ms`);
+            let st = (ONEUSE_RE.test(key) ? oneUseStates.get(key) : loadState(key)) || state;
+            if (st.threadId !== tid) { log(`[compact] ${tag} old-thread completion ignored (session replaced)`); return; }
+            // handleChat reuses the live owner's state, not necessarily this disk
+            // snapshot. Update that same object or a later request loses the notice.
+            const owner = threadOwners.get(tid);
+            if (owner?.state && !owner.retired) { st = owner.state; owner.running = false; }
+            if (compacted) { st.compactedAt = Date.now(); st.compactions = (st.compactions || 0) + 1; }
+            st.pendingCompactNotice = `${model}; summary ${text.length} симв.; тред ${compacted ? "сжат" : "НЕ сжат"} за ${Math.round(elapsedMs / 1000)} с`;
+            persistState(key, st);
+          },
+        });
+        compactLocks.set(tid, lock);
+        lock.start();
+      } else if (ok) {
+        state.pendingCompactNotice = `${model}; summary ${text.length} симв.; тред НЕ сжат (tool call в полёте)`; persistState(key, state);
+      }
       sse(res, { ...base, choices: [{ index: 0, delta: { role: "assistant", content: text } }] });
       sse(res, { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
       const chunk = codexUsageChunk(usage);
       if (chunk) sse(res, { ...base, choices: [], usage: chunk });
       res.write("data: [DONE]\n\n");
       res.close();
-      // 2) native compaction of the live thread — detached from Vellum's stream (it already has the
-      // summary); the next turn on this thread waits on compactLocks instead of hitting
-      // ActiveTurnNotSteerable. Skipped while a tool call is parked (turn still open).
-      if (ok && !parkedNow) {
-        const done = (async () => {
-          const c0 = Date.now(); let compacted = false, cFailed = null;
-          // Release waiting turns only on the compaction TURN's turn/completed, not on the
-          // earlier item/completed(contextCompaction) — see compaction-turn.js.
-          const tracker = createCompactionTracker();
-          const prevHandler = threadHandlers.get(state.threadId);
-          threadHandlers.set(state.threadId, { notif: (method, p) => tracker.onNotification(method, p), request: timeFn });
-          try {
-            await srv.request("thread/compact/start", { threadId: state.threadId });
-            const cd = Date.now() + 180000;
-            while (!tracker.finished && Date.now() < cd) await new Promise(r => setTimeout(r, 150));
-            compacted = tracker.compacted; cFailed = tracker.state.failed;
-            log(`[compact] ${tag} native compaction ${compacted ? "done" : cFailed ? "FAILED: " + cFailed : "TIMEOUT"} in ${Date.now() - c0}ms`);
-            const st = loadState(key) || state;
-            // Model switching may have created a new thread while this detached compact
-            // was running. Never write the old thread's completion into the new state.
-            if (st.threadId !== state.threadId) { log(`[compact] ${tag} old-thread completion ignored (session replaced)`); return; }
-            if (compacted) { st.compactedAt = Date.now(); st.compactions = (st.compactions || 0) + 1; }
-            st.pendingCompactNotice = `${model}; summary ${text.length} симв.; тред ${compacted ? "сжат" : "НЕ сжат"} за ${Math.round((Date.now() - c0) / 1000)} с`;
-            persistState(key, st);
-          } catch (e) { log(`[compact] ${tag} native compaction error: ${String(e).slice(0, 120)}`); }
-          finally { if (prevHandler) threadHandlers.set(state.threadId, prevHandler); else threadHandlers.delete(state.threadId); }
-        })();
-        compactLocks.set(state.threadId, done);
-        done.finally(() => { if (compactLocks.get(state.threadId) === done) compactLocks.delete(state.threadId); });
-      } else if (ok) {
-        state.pendingCompactNotice = `${model}; summary ${text.length} симв.; тред НЕ сжат (tool call в полёте)`; persistState(key, state);
-      }
     } catch (e) {
       log(`[compact] ${tag} ERROR ${String(e).slice(0, 200)}`);
       sse(res, { error: { message: "codex-shim compaction failed: " + String(e), type: "server_error" } });
@@ -735,7 +745,7 @@ async function handleChat(req) {
     async start(controller) {
       res = createSseWriter(controller);
       const fail = msg => {
-        sse(res, { error: { message: String(msg), type: "server_error" } });
+        sse(res, { error: { message: String(msg), type: "server_error", ...(msg?.code ? { code: msg.code } : {}) } });
         res.write("data: [DONE]\n\n"); res.close();
       };
       const noticed = new Set();
@@ -810,9 +820,20 @@ async function handleChat(req) {
           }
         }
 
+        if (compactLocks.has(state.threadId)) {
+          const keepalive = setInterval(() => res.write(": compaction in progress\n\n"), 15000);
+          try { await awaitCompactLock(state.threadId, key.slice(0, 12)); }
+          finally { clearInterval(keepalive); }
+          const fresh = loadState(key);
+          if (fresh?.threadId === state.threadId) {
+            for (const k of ["pendingCompactNotice", "compactedAt", "compactions"]) {
+              if (fresh[k] !== undefined) state[k] = fresh[k];
+            }
+          }
+          if (!liveThreads.has(state.threadId)) return fail("Codex restarted during compaction; please retry");
+        }
         const owner = { key, model, state, allToolNames, running: true, retired: false };
         threadOwners.set(state.threadId, owner);
-        if (compactLocks.has(state.threadId)) { await awaitCompactLock(state.threadId, key.slice(0, 12)); const fresh = loadState(key); if (fresh?.pendingCompactNotice) state.pendingCompactNotice = fresh.pendingCompactNotice; }
         if (state.pendingCompactNotice) { notice("Компакция", state.pendingCompactNotice); delete state.pendingCompactNotice; persistState(key, state); }
         else if (skipped.length) notice("Не отправлено", `${model}; ${skipped.length} старых блоков (~${Math.round(skipped.reduce((n, b) => n + b.text.length, 0) / 1000)}K симв.): история переписана, тред видел исходники`);
         if (pendingNoIdsNotice) {
@@ -1051,6 +1072,7 @@ async function handleRequest(req) {
           ageMin: Math.round((Date.now() - statSync(join(SESS_DIR, f)).mtimeMs) / 60000) };
       });
       return jsonResp({ chats, activeHttpHandlers: threadHandlers.size,
+        compactingThreads: [...compactLocks.values()].map(lock => lock.status),
         runningThreads: [...threadOwners.values()].filter(owner => owner.running && !owner.retired).length,
         queuedToolCount: [...threadOwners.values()].filter(owner => !owner.retired)
           .reduce((n, owner) => n + pendingToolCalls(owner.state).length, 0) });
