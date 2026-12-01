@@ -16,7 +16,7 @@
 //   SHIM_SAFE_MODEL_CATALOG (default ~/codex-shim/native-safe-model-catalog.json)
 //   SHIM_DEBUG=1     verbose logging
 
-import { createCompactionLock, startTurnWithRetry } from "./compaction-turn.js";
+import { createCompactionLock, nativeCompactionSkipReason, startTurnWithRetry } from "./compaction-turn.js";
 import { spawn } from "bun";
 import { createHash } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from "fs";
@@ -160,6 +160,10 @@ srv.onExit = code => {
   liveThreads.clear(); threadOwners.clear();
 };
 srv.onNotification = (method, p) => {
+  // Retain the previous user-turn identity even after its terminal event.
+  const eventOwner = threadOwners.get(p.threadId);
+  if (!compactLocks.has(p.threadId) && eventOwner && !eventOwner.retired && p.turn?.id &&
+      (method === "turn/started" || method === "turn/completed")) eventOwner.lastTurnId = p.turn.id;
   if (method === "thread/tokenUsage/updated") {
     const owner = threadOwners.get(p.threadId);
     if (owner?.state && !owner.retired && recordCodexUsage(owner.state, p.tokenUsage, p.turnId)) persistState(owner.key, owner.state);
@@ -440,10 +444,10 @@ async function handleCompaction({ req, key, model, blocks, lastUserBlock, effort
   const tag = key.slice(0, 12);
   const state = ONEUSE_RE.test(key) ? (oneUseStates.get(key) ?? null) : loadState(key);
   if (!state || !lastUserBlock) { log(`[compact] ${tag} REJECTED: no thread for this chat yet`); return jsonResp({ error: { message: "codex-shim: nothing to compact — no thread for this chat yet", type: "invalid_request_error", code: "no_thread" } }, 409); }
-  // A parked tool call means the live turn is still open: fork for the summary anyway (fork copies
-  // history server-side), skip the native compaction — it would fail on an active turn.
+  // Fork the summary even for a busy thread. This initial observation is only
+  // diagnostic; native eligibility MUST be checked again after the slow fork.
   const parkedNow = Object.keys(state.parked || {}).length;
-  if (parkedNow) log(`[compact] ${tag} tool call in flight (${parkedNow}) — summary only, native compaction skipped`);
+  if (parkedNow) log(`[compact] ${tag} tool call in flight (${parkedNow}) — native eligibility will be rechecked after summary`);
   if (compactLocks.has(state.threadId)) { log(`[compact] ${tag} REJECTED: compaction already running`); return jsonResp({ error: { message: "codex-shim: compaction already in progress", type: "invalid_request_error", code: "busy" } }, 409); }
   if (!liveThreads.has(state.threadId)) {
     try { await srv.request("thread/resume", codexResumeParams(state.threadId, { sandbox: SANDBOX })); liveThreads.add(state.threadId); }
@@ -491,9 +495,16 @@ async function handleCompaction({ req, key, model, blocks, lastUserBlock, effort
       log(`[compact] ${tag} fork summary ${text.length} chars in ${Date.now() - f0}ms valid=${ok} in=${usage.input} cached=${usage.cached} out=${usage.output}`);
       // Register before closing the summary stream: the very next HTTP request
       // must see the lock even when native compaction takes longer than its wait budget.
-      if (ok && !parkedNow) {
-        const tid = state.threadId;
+      const tid = state.threadId;
+      const latest = ONEUSE_RE.test(key) ? oneUseStates.get(key) : loadState(key);
+      const currentOwner = threadOwners.get(tid);
+      const currentState = latest?.threadId === tid && currentOwner?.state && !currentOwner.retired
+        ? currentOwner.state : latest;
+      const skipReason = nativeCompactionSkipReason({ threadId: tid, state: currentState,
+        owner: currentOwner, hasHandler: threadHandlers.has(tid), hasLock: compactLocks.has(tid) });
+      if (ok && !skipReason) {
         const lock = createCompactionLock({ threadId: tid,
+          excludedTurnIds: [currentOwner?.lastTurnId],
           request: (method, params) => srv.request(method, params),
           softTimeoutMs: COMPACT_SOFT_MS, interruptAfterMs: COMPACT_INTERRUPT_MS,
           log: message => log(`[compact] ${tag} ${message}`),
@@ -515,7 +526,13 @@ async function handleCompaction({ req, key, model, blocks, lastUserBlock, effort
         compactLocks.set(tid, lock);
         lock.start();
       } else if (ok) {
-        state.pendingCompactNotice = `${model}; summary ${text.length} симв.; тред НЕ сжат (tool call в полёте)`; persistState(key, state);
+        log(`[compact] ${tag} summary only; native compaction skipped after fork: ${skipReason}`);
+        // Never persist the pre-fork snapshot: it can erase a newly parked tool
+        // or resurrect a replaced session. A concurrent compact owns its notice.
+        if (currentState?.threadId === tid && !currentOwner?.retired && !compactLocks.has(tid)) {
+          currentState.pendingCompactNotice = `${model}; summary ${text.length} симв.; тред НЕ сжат (${skipReason})`;
+          persistState(key, currentState);
+        }
       }
       sse(res, { ...base, choices: [{ index: 0, delta: { role: "assistant", content: text } }] });
       sse(res, { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
@@ -832,7 +849,8 @@ async function handleChat(req) {
           }
           if (!liveThreads.has(state.threadId)) return fail("Codex restarted during compaction; please retry");
         }
-        const owner = { key, model, state, allToolNames, running: true, retired: false };
+        const owner = { key, model, state, allToolNames, running: true, retired: false,
+          lastTurnId: threadOwners.get(state.threadId)?.lastTurnId };
         threadOwners.set(state.threadId, owner);
         if (state.pendingCompactNotice) { notice("Компакция", state.pendingCompactNotice); delete state.pendingCompactNotice; persistState(key, state); }
         else if (skipped.length) notice("Не отправлено", `${model}; ${skipped.length} старых блоков (~${Math.round(skipped.reduce((n, b) => n + b.text.length, 0) / 1000)}K симв.): история переписана, тред видел исходники`);

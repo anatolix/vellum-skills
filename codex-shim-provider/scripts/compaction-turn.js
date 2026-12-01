@@ -3,15 +3,32 @@
 // arrives earlier and must NOT release waiting turns (that race produced
 // "ActiveTurnNotSteerable { turn_kind: Compact }" on Oct 4 2026).
 
-export function createCompactionTracker() {
+export function createCompactionTracker({ excludedTurnIds = [], log = () => {} } = {}) {
+  const excluded = new Set(excludedTurnIds.filter(Boolean));
   const s = { sawCompactionItem: false, turnCompleted: false, failed: null, turnId: null };
   return {
     state: s,
     onNotification(method, p = {}) {
-      if (method === "turn/started" && p.turn?.id && !s.turnId) s.turnId = p.turn.id;
-      if (p.turn?.id && s.turnId && p.turn.id !== s.turnId) return;
+      const id = p.turn?.id || p.turnId;
+      if (id && excluded.has(id)) {
+        if (method === "turn/started" || method === "turn/completed") log(`ignored previous turn: ${method} id=${id}`);
+        return;
+      }
+      // A completion is never identity evidence. In particular compact/start
+      // can interrupt an earlier user turn BEFORE starting its own Compact turn.
+      const identityEvent = method === "turn/started" ||
+        ((method === "item/started" || method === "item/completed") && p.item?.type === "contextCompaction");
+      if (!s.turnId && identityEvent && id) {
+        s.turnId = id;
+        log(`bound compact turn id=${id} via ${method}`);
+      }
+      if (!s.turnId || !id || id !== s.turnId) {
+        if (method === "turn/completed") log(`ignored unbound/foreign completion id=${id || "missing"} expected=${s.turnId || "unbound"}`);
+        return;
+      }
       if (method === "item/completed" && p.item?.type === "contextCompaction") s.sawCompactionItem = true;
       if (method === "turn/completed") {
+        log(`compact terminal id=${id} status=${p.turn?.status || "unknown"}`);
         if (p.turn?.status !== "completed" || p.turn?.error) s.failed = p.turn?.error?.message || `compaction turn ${p.turn?.status || "unknown"}`;
         else s.turnCompleted = true;
       }
@@ -19,6 +36,16 @@ export function createCompactionTracker() {
     get finished() { return s.turnCompleted || s.failed != null; },
     get compacted() { return s.turnCompleted && s.failed == null; },
   };
+}
+
+// Called AGAIN after the slow summary fork, immediately before installing the
+// native guard (no await between this decision and lock registration).
+export function nativeCompactionSkipReason({ threadId, state, owner, hasHandler, hasLock }) {
+  if (!state || state.threadId !== threadId || owner?.retired) return "session replaced";
+  if (hasLock) return "another compaction is running";
+  if (Object.keys(state.parked || {}).length || Object.keys(owner?.state?.parked || {}).length) return "tool call in flight";
+  if (owner?.running || hasHandler) return "user turn in flight";
+  return null;
 }
 
 export function isCompactTurnBusy(e) {
@@ -51,8 +78,8 @@ export class CompactionBusyError extends Error {
 
 export function createCompactionLock({ threadId, request, softTimeoutMs = 180000,
   interruptAfterMs = 600000, log = () => {}, onFinish = () => {},
-  setTimer = setTimeout, clearTimer = clearTimeout, now = () => Date.now() }) {
-  const tracker = createCompactionTracker();
+  setTimer = setTimeout, clearTimer = clearTimeout, now = () => Date.now(), excludedTurnIds = [] }) {
+  const tracker = createCompactionTracker({ excludedTurnIds, log });
   const startedAt = now();
   let resolveDone, settled = false, started = false, interruptDue = false, interruptSent = false;
   let softTimer, hardTimer;

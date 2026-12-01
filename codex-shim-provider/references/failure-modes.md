@@ -77,3 +77,36 @@ completion, rejected interrupt, retained input on retry and unaffected other cha
 Deployment: commit and push canonical repo first, verify recursive module hashes,
 then wait for finalized initiating reply, no active Codex work/compaction, no
 recent parked calls and a quiet journal. Restart ONLY `codex-shim.service`.
+
+
+### Previous-turn completion races native compaction (Dec 1)
+
+The Nov 30 timeout fix did not cover a terminal notification arriving before
+native compaction bound its own turn ID. In the Dec 1 incident the guard released
+in 34 ms with `compaction turn interrupted`, while Codex still reported a Compact
+turn busy. The preceding summary fork lasted 85 seconds: a user turn was running
+and parked a tool during that interval. Exact upstream event IDs were not logged
+in that incident, so previous-turn attribution is inferred, not a traced fact.
+Both code defects are reproduced independently with fake-app-server HTTP tests.
+
+- A tracker now binds only on `turn/started` or an identified `contextCompaction`
+  item. A terminal event cannot establish identity: it must carry the bound ID.
+  Missing, unbound, previous and foreign IDs cannot release the guard.
+- The known previous user-turn ID is excluded even from late `turn/started`
+  notifications. Binding and ignored/accepted terminal IDs are logged.
+- After the fork, synchronously re-read current session/owner/tool/handler/lock
+  state before starting native compaction. Busy, replaced or already-compacting
+  threads get the summary only. Do not overwrite fresh parked calls with the
+  pre-fork disk snapshot. No await separates eligibility and lock registration.
+- Caller timeouts, soft timeout and watchdog behavior from Nov 30 are unchanged.
+  Missing identity fails closed; do not unlock on a timer or interrupt ACK.
+
+Tests: `bun test scripts/` and `python3 tests/test-compaction-timeout.py`.
+The latter adds early/foreign/id-less terminals and user/tool activity during the
+summary fork. `COMPACT_TEST_CASES=early-terminal` (or `park-during-fork`,
+`run-during-fork`) selects a regression for baseline checks. Tests spawn isolated
+ports/temp directories and never restart or modify the live shim.
+
+Deployment is separate: this fix must not be copied to runtime or restarted until
+Anatoly explicitly commands it. A passing fake-server suite is not a production
+end-to-end verification.

@@ -3,15 +3,17 @@ import { createCompactionTracker, isCompactTurnBusy, startTurnWithRetry } from "
 
 test("contextCompaction item alone does not finish the compaction turn", () => {
   const t = createCompactionTracker();
-  t.onNotification("item/completed", { item: { type: "contextCompaction" } });
+  t.onNotification("turn/started", { turn: { id: "compact" } });
+  t.onNotification("item/completed", { turnId: "compact", item: { type: "contextCompaction" } });
   expect(t.finished).toBe(false);
-  t.onNotification("turn/completed", { turn: { status: "completed" } });
+  t.onNotification("turn/completed", { turn: { id: "compact", status: "completed" } });
   expect(t.finished).toBe(true); expect(t.compacted).toBe(true);
 });
 
 test("failed compaction turn finishes but is not compacted", () => {
   const t = createCompactionTracker();
-  t.onNotification("turn/completed", { turn: { status: "failed", error: { message: "boom" } } });
+  t.onNotification("turn/started", { turn: { id: "compact" } });
+  t.onNotification("turn/completed", { turn: { id: "compact", status: "failed", error: { message: "boom" } } });
   expect(t.finished).toBe(true); expect(t.compacted).toBe(false); expect(t.state.failed).toBe("boom");
 });
 
@@ -123,4 +125,61 @@ test("start RPC rejection after turn/started is uncertain: retain lock until ter
   const f = fixture(async () => { throw new Error("late start error"); });
   f.lock.start(); f.start(); await f.tick(1); await f.tick(1);
   expect(f.lock.finished).toBe(false); f.end(); expect((await f.lock.done).compacted).toBe(true);
+});
+
+import { nativeCompactionSkipReason } from "./compaction-turn.js";
+
+test("earlier user turn cannot unlock an unbound compaction (Dec 1 regression)", async () => {
+  const f = fixture(); f.lock.start();
+  for (const status of ["completed", "interrupted", "failed"]) f.end(status, "previous-user-turn");
+  expect(f.lock.finished).toBe(false); expect(f.lock.status.turnId).toBeNull();
+  const waiting = f.lock.wait(200).catch(e => e); await f.tick(201);
+  expect(await waiting).toBeInstanceOf(CompactionBusyError);
+  f.start(); f.end("interrupted", "previous-user-turn");
+  expect(f.lock.finished).toBe(false); f.end();
+  expect((await f.lock.done).compacted).toBe(true);
+});
+
+test("missing terminal id never unlocks even after binding", () => {
+  const t = createCompactionTracker();
+  t.onNotification("turn/started", { turn: { id: "compact" } });
+  t.onNotification("turn/completed", { turn: { status: "completed" } });
+  expect(t.finished).toBe(false);
+  t.onNotification("turn/completed", { turn: { id: "compact", status: "completed" } });
+  expect(t.compacted).toBe(true);
+});
+
+test("known previous turn cannot bind via late start or context item", () => {
+  const t = createCompactionTracker({ excludedTurnIds: ["previous"] });
+  t.onNotification("turn/started", { turn: { id: "previous" } });
+  t.onNotification("item/completed", { turnId: "previous", item: { type: "contextCompaction" } });
+  t.onNotification("turn/completed", { turn: { id: "previous", status: "interrupted" } });
+  expect(t.state.turnId).toBeNull(); expect(t.finished).toBe(false);
+  t.onNotification("turn/started", { turn: { id: "compact" } });
+  t.onNotification("turn/completed", { turn: { id: "compact", status: "completed" } });
+  expect(t.compacted).toBe(true);
+});
+
+test("identified contextCompaction item may bind but cannot finish", () => {
+  const t = createCompactionTracker();
+  t.onNotification("item/completed", { item: { type: "contextCompaction" } });
+  expect(t.state.turnId).toBeNull();
+  t.onNotification("item/completed", { turnId: "compact", item: { type: "contextCompaction" } });
+  expect(t.state.turnId).toBe("compact"); expect(t.finished).toBe(false);
+  t.onNotification("turn/completed", { turn: { id: "other", status: "failed" } });
+  expect(t.finished).toBe(false);
+  t.onNotification("turn/completed", { turn: { id: "compact", status: "completed" } });
+  expect(t.compacted).toBe(true);
+});
+
+test("post-fork native compaction decision uses current lifecycle, not old snapshot", () => {
+  const base = { threadId: "t", state: { threadId: "t", parked: {} }, owner: { running: false } };
+  expect(nativeCompactionSkipReason(base)).toBeNull();
+  expect(nativeCompactionSkipReason({ ...base, state: { threadId: "replacement" } })).toBe("session replaced");
+  expect(nativeCompactionSkipReason({ ...base, state: null })).toBe("session replaced");
+  expect(nativeCompactionSkipReason({ ...base, hasLock: true })).toBe("another compaction is running");
+  expect(nativeCompactionSkipReason({ ...base, hasHandler: true })).toBe("user turn in flight");
+  expect(nativeCompactionSkipReason({ ...base, owner: { running: true } })).toBe("user turn in flight");
+  expect(nativeCompactionSkipReason({ ...base, state: { threadId: "t", parked: { x: {} } } })).toBe("tool call in flight");
+  expect(nativeCompactionSkipReason({ ...base, owner: { state: { parked: { x: {} } } } })).toBe("tool call in flight");
 });

@@ -54,3 +54,12 @@ Tests use a fake app-server on an ephemeral port and temporary state. They do no
 Install the sibling `shim-ui/` directory as the workspace plugin `plugins/shim-ui`, activate it through native plugin IPC, and set `SHIM_UI_SOCKET` on this shim. Requires Vellum 0.12.6 and `exportSourceIds: true` (wire v3 reply_id). Full setup, exclusions and rollback: `../shim-ui/README.md`.
 
 Cached / Uncached / Out are per HTTP/model response, never whole-chat or whole multi-tool turn totals. History restoration is reported on first full-history feed. Warnings are 🔴 native cards; they are excluded by both OpenAI and Anthropic prompt serializers. Old synthetic notice tools are only stripped from historical input; no new fake tool, text warning, or diagnostic reasoning fallback is generated. `SHIM_NOTICE_FMT` and `SHIM_NOTICE_TEXT_INTERFACES` are obsolete. Non-rendering channels receive no text fallback. HTTP/SSE errors and genuine tool-result errors remain errors. Disable the old token-usage-card pilot.
+
+
+#### Dec 1 compaction identity regression
+
+Native compaction completion requires a bound, matching turn ID, never an
+unbound/foreign/id-less `turn/completed`. Recheck current running/parked/handler
+and session state **after** fork summarization; busy threads get summary only.
+See `references/failure-modes.md` for the Dec 1 regression and isolated HTTP tests.
+Commit/push is not deployment. Apply/restart only with explicit authorization.
